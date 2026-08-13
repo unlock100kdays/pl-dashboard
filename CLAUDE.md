@@ -37,6 +37,9 @@ bundler, a framework, or a package.json unless the task genuinely requires one.
   re-validating.
 - **Deleting a project or category never deletes money.** Entries keep their
   amounts and just lose the tag.
+- **Imported entries carry an `importKey`** — the source row's own id from the
+  CSV. It's the only thing stopping a re-imported statement from posting the
+  same spend twice, so nothing may strip unknown fields off a transaction.
 - **Each chart draw fully rebuilds its host's `innerHTML`.** That's deliberate —
   it's what lets the chart recover from the empty state. Don't "optimise" it into
   a partial update without handling that path.

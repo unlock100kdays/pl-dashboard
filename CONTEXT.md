@@ -78,7 +78,7 @@ serve the folder — both work.
 1. **Overview** — hero net profit + delta vs previous period, four stat tiles,
    cash-flow columns by month, category ranking bars, project P&L table, recent feed
 2. **Transactions** — full ledger; search, filter by direction/category/project,
-   sortable columns, CSV export, inline edit/delete
+   sortable columns, CSV import/export, inline edit/delete
 3. **Projects** — one card per project with net, in/out split, margin, team size, budget used
 4. **Employees** — roster + salary cost tiles, and pay runs
 5. **Categories** — manage income and expense categories, each with its own share meter
@@ -112,6 +112,13 @@ that sums money must branch on `type` — never assume a negative amount.
 - **A pay run writes one expense per person**, tagged to that person's assigned
   project and stamped with `payrun` + `employee` ids. Reversing a run deletes
   every transaction carrying its `payrun` id, so the link must stay intact.
+- **CSV import dedupes on `importKey`.** Every entry brought in from a bank or
+  card export stores that row's own id there, and a row whose key is already in
+  the ledger is skipped. Drop the field and re-importing an export silently
+  doubles the spend. Categories are typed, so an import that spans both
+  directions files each row under a category of the matching type — a mixed
+  file can therefore create both an income and an expense category of the same
+  name. Column guesses live in `CSV_COL_HINTS`; add new header spellings there.
 - **Deleting a project or category never deletes money.** Entries keep their
   amounts and just lose the tag (project → blank, category → "Uncategorised").
 - **Charts are hand-built SVG** — no chart library. Each draw fully rebuilds its

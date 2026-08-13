@@ -25,13 +25,24 @@ python3 -m http.server 8000
 | View | What it does |
 |---|---|
 | **Overview** | Net profit + trend, money in/out, margin, payroll cost, cash flow by month, category ranking, profit by project, recent activity |
-| **Transactions** | The full ledger — search, filter by direction/category/project, sortable columns, CSV export |
+| **Transactions** | The full ledger — search, filter by direction/category/project, sortable columns, CSV import and export |
 | **Projects** | A card per project: net, in/out split, margin, team size, budget used |
 | **Employees** | Roster with salary at any frequency (monthly/annual/biweekly/weekly/hourly), all normalised to monthly cost — plus payroll runs |
 | **Categories** | Manage income and cost categories, each with a share meter |
-| **Settings** | Company name, 9 currencies, JSON backup/restore, CSV export, sample data, wipe |
+| **Settings** | Company name, 9 currencies, JSON backup/restore, CSV import/export, sample data, wipe |
 
 Light and dark themes; works down to 390px wide.
+
+### Importing a bank or card export
+
+**Transactions → Import CSV** (also in Settings → Your data) takes a statement
+export straight from a bank or card provider. It reads the header row, guesses
+which column is the date, amount, description, reference, status and row id,
+and files every row under one category, project and payment method that you
+pick once for the whole file. Names that don't exist yet are created.
+
+Reversed and declined rows are skipped by default, and each entry remembers its
+source row id — so re-importing the same export adds nothing twice.
 
 ## Where the data lives
 

@@ -2802,6 +2802,258 @@ $('#importFile').addEventListener('change', async (e) => {
   } catch { toast('That file is not a valid backup', 'bad'); }
   e.target.value = '';
 });
+/* ═══════════════════════════════════════════════════════
+   CSV import
+   Brings a bank or card export straight into the ledger: one row
+   becomes one entry, filed under the category, project and payment
+   method picked once for the whole file.
+
+   Re-importing is safe. Every imported entry remembers the source
+   row's unique id in `importKey`, and a row whose key is already in
+   the ledger is counted as a duplicate and skipped rather than
+   posted twice.
+   ═══════════════════════════════════════════════════════ */
+
+/** RFC 4180-ish: quoted fields, doubled quotes inside them, commas and
+ *  newlines inside quotes, LF or CRLF. Written out rather than split(',')
+ *  because bank exports quote descriptions that contain commas. */
+function parseCsv(text) {
+  const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;   // strip BOM
+  const rows = [];
+  let row = [], field = '', quoted = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (quoted) {
+      if (c !== '"') field += c;
+      else if (src[i + 1] === '"') { field += '"'; i++; }
+      else quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === ',') { row.push(field); field = ''; }
+    else if (c === '\n') { row.push(field); field = ''; rows.push(row); row = []; }
+    else if (c !== '\r') field += c;
+  }
+  if (field !== '' || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((f) => f.trim() !== ''));   // drop blank lines
+}
+
+/* Header guesses. `exact` wins first so a file with a plain "Date"
+   column beats a fuzzy match on "Authorization Date". */
+const CSV_COL_HINTS = {
+  colDate:   { exact: ['date', 'date (utc)', 'transaction date', 'posted date', 'completed date'], like: /date/i, avoid: /auth|expiry|expiration|created/i },
+  colAmount: { exact: ['amount', 'value', 'debit'], like: /amount|value|debit/i, avoid: /foreign|rate|balance/i },
+  colDesc:   { exact: ['description', 'memo', 'details', 'narration', 'merchant', 'payee', 'note', 'notes'], like: /descript|memo|detail|narration|merchant|payee|note/i, avoid: /external|card|account|group/i },
+  colRef:    { exact: ['reference number', 'reference', 'invoice', 'order id'], like: /reference|invoice/i, avoid: /^id$/i },
+  colStatus: { exact: ['status', 'state'], like: /status/i, avoid: /reason/i },
+  colKey:    { exact: ['id', 'transaction id', 'transaction ref'], like: /transaction id/i, avoid: /card|account|order|receiver|virtual/i },
+};
+
+function detectCsvCol(headers, hint) {
+  const norm = headers.map((h) => h.trim().toLowerCase());
+  for (const want of hint.exact) { const i = norm.indexOf(want); if (i >= 0) return i; }
+  for (let i = 0; i < headers.length; i++) {
+    if (hint.avoid && hint.avoid.test(headers[i])) continue;
+    if (hint.like.test(headers[i])) return i;
+  }
+  return -1;
+}
+
+/** Money as written by banks: "$1,234.56", "-6", "(42.00)", "1 234,00 USD". */
+function parseCsvAmount(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return NaN;
+  const negative = s.includes('-') || /^\(.*\)$/.test(s);
+  const digits = s.replace(/[^0-9.,]/g, '');
+  if (!digits) return NaN;
+  // last separator with 1-2 trailing digits is the decimal point; the rest are grouping
+  const m = digits.match(/[.,](\d{1,2})$/);
+  const whole = (m ? digits.slice(0, -m[0].length) : digits).replace(/[.,]/g, '');
+  const n = Number(whole + (m ? '.' + m[1] : ''));
+  if (!Number.isFinite(n)) return NaN;
+  return negative ? -n : n;
+}
+
+/** ISO first (what every export this was built against uses), then
+ *  whatever the browser can parse. Read as a local calendar date so a
+ *  timestamped row never lands on the day before. */
+function parseCsvDate(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const d = new Date(s);
+  return isNaN(d) ? '' : isoLocal(d);
+}
+
+const CSV_DEAD_STATUS = /^(reversed|declined|cancell?ed|failed|void(ed)?|expired|rejected|error)$/i;
+const CSV_LIVE_STATUS = /^(settled|completed|complete|posted|success(ful)?|cleared|paid|ok)$/i;
+const normName = (s) => String(s ?? '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+
+let csvFile = null;   // { name, headers, rows }
+
+/** Everything the form currently implies, without touching state — this
+ *  runs on every keystroke to drive the preview, and once more on submit
+ *  so what gets imported is exactly what was previewed. */
+function csvPlan() {
+  const f = $('#csvForm').elements;
+  const col = (k) => Number(f[k].value);
+  const cols = { date: col('colDate'), amount: col('colAmount'), desc: col('colDesc'), ref: col('colRef'), status: col('colStatus'), key: col('colKey') };
+  const dir = f.dir.value;
+  const skipDead = f.skipFailed.checked;
+
+  const seen = new Set(state.transactions.map((t) => t.importKey).filter(Boolean));
+  const out = { entries: [], skipped: 0, duplicates: 0, invalid: 0, income: 0, expense: 0 };
+
+  for (const r of csvFile.rows) {
+    const cell = (i) => (i >= 0 ? String(r[i] ?? '').trim() : '');
+    const status = cell(cols.status);
+    if (skipDead && CSV_DEAD_STATUS.test(status)) { out.skipped++; continue; }
+
+    const raw = parseCsvAmount(cell(cols.amount));
+    const date = parseCsvDate(cell(cols.date));
+    if (!Number.isFinite(raw) || !raw || !date) { out.invalid++; continue; }
+
+    const type = dir === 'auto' ? (raw < 0 ? 'expense' : 'income') : dir;
+    const amount = Math.abs(raw);
+    const desc = cell(cols.desc);
+    const key = cell(cols.key) || `${date}|${raw}|${desc}|${cell(cols.ref)}`;
+    if (seen.has(key)) { out.duplicates++; continue; }
+    seen.add(key);
+
+    // a still-pending card authorisation is real money committed, so it
+    // comes in — but the entry says so rather than looking settled
+    const note = status && !CSV_LIVE_STATUS.test(status) ? ` (${status.toLowerCase()})` : '';
+    out.entries.push({
+      type, amount, date, importKey: key,
+      description: (desc + note).trim(),
+      reference: cell(cols.ref),
+    });
+    out[type] += amount;
+  }
+  out.entries.sort((a, b) => a.date.localeCompare(b.date) || a.description.localeCompare(b.description));
+  return out;
+}
+
+function updateCsvPreview() {
+  if (!csvFile) return;
+  const plan = csvPlan();
+  const bits = [];
+  if (plan.expense) bits.push(`<strong>${fmtMoney(plan.expense)}</strong> money out`);
+  if (plan.income) bits.push(`<strong>${fmtMoney(plan.income)}</strong> money in`);
+  if (plan.duplicates) bits.push(`${plan.duplicates} already imported`);
+  if (plan.skipped) bits.push(`${plan.skipped} reversed or declined`);
+  if (plan.invalid) bits.push(`${plan.invalid} unreadable`);
+
+  const el = $('#csvPreview');
+  el.classList.toggle('is-empty', !plan.entries.length);
+  el.innerHTML = plan.entries.length
+    ? `<strong>${plan.entries.length} ${plan.entries.length === 1 ? 'entry' : 'entries'}</strong> ready · ${bits.join(' · ')}`
+    : `Nothing to import — ${bits.length ? bits.join(' · ') : 'no rows matched the chosen columns'}.`;
+  $('#csvImportBtn').disabled = !plan.entries.length;
+  $('#csvImportBtn').textContent = plan.entries.length ? `Import ${plan.entries.length} entries` : 'Import entries';
+}
+
+function openCsvModal() {
+  const form = $('#csvForm');
+  const optionsFor = (selected) => `<option value="-1">— None —</option>` +
+    csvFile.headers.map((h, i) => `<option value="${i}"${i === selected ? ' selected' : ''}>${esc(h || `Column ${i + 1}`)}</option>`).join('');
+
+  for (const [name, hint] of Object.entries(CSV_COL_HINTS)) {
+    form.elements[name].innerHTML = optionsFor(detectCsvCol(csvFile.headers, hint));
+  }
+  const listHtml = (names) => names.map((n) => `<option value="${esc(n)}"></option>`).join('');
+  $('#csvCatList').innerHTML = listHtml(state.categories.map((c) => c.name));
+  $('#csvProjList').innerHTML = listHtml(state.projects.map((p) => p.name));
+  $('#csvMethodList').innerHTML = listHtml(state.paymentMethods.map((m) => m.name));
+
+  form.elements.dir.value = 'expense';
+  form.elements.skipFailed.checked = true;
+  $('#csvFileChip').innerHTML = `<b>${esc(csvFile.name)}</b><span>${csvFile.rows.length} rows · ${csvFile.headers.length} columns</span>`;
+  syncSelectLabels(form);
+  updateCsvPreview();
+  $('#csvModal').showModal();
+}
+
+/* Find-or-create, so a name typed in the import form doesn't have to be
+   set up by hand first. Matching ignores case and punctuation, so
+   "Marketing and Ads" lands on the existing "Marketing & ads". */
+function ensureCategory(name, type) {
+  const hit = state.categories.find((c) => c.type === type && normName(c.name) === normName(name));
+  if (hit) return hit.id;
+  const rec = { id: uid(), name, type };
+  state.categories.push(rec);
+  return rec.id;
+}
+function ensureProject(name) {
+  const hit = state.projects.find((p) => normName(p.name) === normName(name));
+  if (hit) return hit.id;
+  const rec = { id: uid(), name, client: '', status: 'Active', budget: 0, startDate: '', endDate: '', description: '' };
+  state.projects.push(rec);
+  return rec.id;
+}
+function ensureMethod(name) {
+  const hit = state.paymentMethods.find((m) => normName(m.name) === normName(name));
+  if (hit) return hit.name;
+  state.paymentMethods.push({ id: uid(), name });
+  return name;
+}
+
+$('#importCsv').addEventListener('click', () => $('#importCsvFile').click());
+$('#txImport').addEventListener('click', () => $('#importCsvFile').click());
+
+$('#importCsvFile').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';                                  // same file twice in a row still fires
+  if (!file) return;
+  try {
+    const rows = parseCsv(await file.text());
+    if (rows.length < 2 || rows[0].length < 2) throw new Error('not a table');
+    csvFile = { name: file.name, headers: rows[0].map((h) => h.trim()), rows: rows.slice(1) };
+    openCsvModal();
+  } catch {
+    toast('Could not read that file — it needs a header row and at least one entry', 'bad');
+  }
+});
+
+$('#csvForm').addEventListener('input', updateCsvPreview);
+$('#csvForm').addEventListener('change', updateCsvPreview);
+
+$('#csvForm').addEventListener('submit', (e) => {
+  if (!csvFile) return;
+  const plan = csvPlan();
+  if (!plan.entries.length) { e.preventDefault(); toast('Nothing in this file to import', 'warn'); return; }
+
+  // NB: not `catName` / `projName` — both are module-level helpers
+  const f = e.target.elements;
+  const categoryName = f.category.value.trim();
+  const projectName = f.project.value.trim();
+  const methodName = f.payMethod.value.trim();
+
+  const project = projectName ? ensureProject(projectName) : '';
+  const method = methodName ? ensureMethod(methodName) : '';
+  const created = Date.now();
+
+  plan.entries.forEach((row, i) => {
+    state.transactions.push({
+      id: uid(),
+      created: created + i,
+      type: row.type,
+      amount: row.amount,
+      date: row.date,
+      category: categoryName ? ensureCategory(categoryName, row.type) : '',
+      project,
+      description: row.description,
+      method,
+      reference: row.reference,
+      employee: '', subscriptionId: '', vendor: '',
+      importKey: row.importKey,
+    });
+  });
+
+  save(); renderAll(); setView('transactions');
+  toast(`Imported ${plan.entries.length} entries`);
+  csvFile = null;
+});
+
 $('#loadDemo').addEventListener('click', async () => {
   if (await confirmAction('Load sample data?', 'This replaces anything currently in the dashboard.')) {
     seedDemo(); hydrateSettings(); renderAll(); setView('overview'); toast('Sample company loaded');
